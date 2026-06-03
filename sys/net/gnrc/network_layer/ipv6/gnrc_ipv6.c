@@ -45,7 +45,16 @@
 
 #include "net/gnrc/ipv6.h"
 
+/* Set GNRC_IPV6_DEBUG=1 (e.g. from the application Makefile via CFLAGS) to
+ * enable verbose debug output only for the GNRC IPv6 network layer. */
+#ifndef GNRC_IPV6_DEBUG
+#define GNRC_IPV6_DEBUG     0
+#endif
+#if GNRC_IPV6_DEBUG
+#define ENABLE_DEBUG        1
+#else
 #define ENABLE_DEBUG        0
+#endif
 #include "debug.h"
 
 #define _MAX_L2_ADDR_LEN    (8U)
