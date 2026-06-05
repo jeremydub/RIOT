@@ -29,6 +29,13 @@
 #define ENABLE_DEBUG 0
 #include "debug.h"
 
+/* Set CC2538_RF_RENODE_FIX=1 (e.g. from the application Makefile via CFLAGS)
+ * to enable the Renode-compatibility workarounds in cc2538_irq_handler().
+ * When 0, the original upstream (hardware) behaviour is kept. */
+#ifndef CC2538_RF_RENODE_FIX
+#define CC2538_RF_RENODE_FIX 0
+#endif
+
 static const ieee802154_radio_ops_t cc2538_rf_ops;
 
 static ieee802154_dev_t *cc2538_rf_hal;
@@ -368,21 +375,59 @@ void cc2538_irq_handler(void)
     uint8_t handled_f0 = 0;
     uint8_t handled_f1 = 0;
 
+#if CC2538_RF_RENODE_FIX
+    if (cc2538_state == CC2538_STATE_TRX_TRANSITION) {
+        /* Renode runs the ISR in the window hardware masks. Clear EVERYTHING
+         * pending (F0 and F1) so the IRQ line de-asserts. Leaving any flag
+         * latched re-enters the ISR immediately, and since the foreground
+         * can't leave TRX_TRANSITION while the ISR storms, the CPU deadlocks.
+         * A dropped completion is recovered by upper-layer retry; the storm
+         * is not. */
+        RFCORE_SFR_RFIRQF0 &= ~flags_f0;
+        RFCORE_SFR_RFIRQF1 &= ~flags_f1;
+        return;
+    }
+#else
     assert(cc2538_state != CC2538_STATE_TRX_TRANSITION);
+#endif
 
     if (flags_f1 & TXDONE) {
         handled_f1 |= TXDONE;
+#if CC2538_RF_RENODE_FIX
+        DEBUG("TXDONE state=%i f1=%02x\n", cc2538_state, (unsigned)flags_f1);
+        /* TXDONE marks the end of the TX chain. The radio is not busy anymore.
+         *
+         * On hardware this only fires while we are TX_BUSY. Under Renode the
+         * cc2538 RF model can re-raise a stale TXDONE after the completion has
+         * already been confirmed (state advanced to CONFIRM_TX / READY), which
+         * previously tripped `assert(cc2538_state == CC2538_STATE_TX_BUSY)`.
+         * State-gate the handling: act on the legitimate completion, and
+         * acknowledge-and-ignore a spurious/replayed TXDONE in any other state. */
+        if (cc2538_state == CC2538_STATE_TX_BUSY) {
+            cc2538_state = CC2538_STATE_CONFIRM_TX;
+            cc2538_rf_hal->cb(cc2538_rf_hal, IEEE802154_RADIO_CONFIRM_TX_DONE);
+        }
+#else
         /* TXDONE marks the end of the TX chain. The radio is not busy anymore */
         assert(cc2538_state == CC2538_STATE_TX_BUSY);
         cc2538_state = CC2538_STATE_CONFIRM_TX;
         cc2538_rf_hal->cb(cc2538_rf_hal, IEEE802154_RADIO_CONFIRM_TX_DONE);
+#endif
     }
 
     /* The RX chain is not busy anymore on TXACKDONE event */
     if (flags_f1 & TXACKDONE) {
         handled_f1 |= TXACKDONE;
+#if CC2538_RF_RENODE_FIX
+        /* Same Renode replay concern as TXDONE: only act when we are actually
+         * transmitting an ACK, otherwise acknowledge and ignore. */
+        if (cc2538_state == CC2538_STATE_TX_ACK) {
+            cc2538_state = CC2538_STATE_READY;
+        }
+#else
         assert(cc2538_state == CC2538_STATE_TX_ACK);
         cc2538_state = CC2538_STATE_READY;
+#endif
     }
 
     if ((flags_f0 & SFD)) {
@@ -400,9 +445,18 @@ void cc2538_irq_handler(void)
              * ignore it */
             break;
         default:
+#if CC2538_RF_RENODE_FIX
+            /* On hardware this is unreachable. Under Renode an SFD edge can be
+             * delivered in an unexpected state because TX/RX sequencing is not
+             * modeled with hardware timing; acknowledge and ignore instead of
+             * panicking. */
+            DEBUG("ERROR: SFD in cc2538_state: %i\n", cc2538_state);
+            break;
+#else
             /* This should never happen */
             DEBUG("ERROR: cc2538_state: %i\n", cc2538_state);
             assert(false);
+#endif
         }
     }
 
@@ -424,7 +478,17 @@ void cc2538_irq_handler(void)
                 cc2538_state = CC2538_STATE_READY;
             }
             else {
+#if CC2538_RF_RENODE_FIX
+                /* The RF block sends the ACK autonomously; under Renode its
+                 * TXACKDONE is not timed like hardware, so parking the HAL in a
+                 * blocking TX_ACK wedges it (the SubMAC's post-RX set_rx then hits
+                 * state != READY → -EBUSY and no frame can be queued again).
+                 * Treat the auto-ACK as fire-and-forget: stay READY and let the
+                 * state-gated TXACKDONE handler swallow the now-spurious event. */
+                cc2538_state = CC2538_STATE_READY;
+#else
                 cc2538_state = CC2538_STATE_TX_ACK;
+#endif
             }
             cc2538_rf_hal->cb(cc2538_rf_hal, IEEE802154_RADIO_INDICATION_RX_DONE);
         }
@@ -460,9 +524,17 @@ void cc2538_irq_handler(void)
             cc2538_rf_hal->cb(cc2538_rf_hal, IEEE802154_RADIO_CONFIRM_CCA);
             break;
         default:
+#if CC2538_RF_RENODE_FIX
+            /* On hardware this is unreachable. Under Renode a CSP_STOP can be
+             * delivered together with / after TXDONE, by which point the state
+             * has already advanced (e.g. CONFIRM_TX); acknowledge and ignore
+             * instead of panicking. */
+            DEBUG("ERROR: CSP_STOP in cc2538_state: %i\n", cc2538_state);
+#else
             /* This should never happen */
             DEBUG("ERROR: cc2538_state: %i\n", cc2538_state);
             assert(false);
+#endif
             break;
         }
     }
